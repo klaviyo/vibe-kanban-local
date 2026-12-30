@@ -4,6 +4,7 @@
 //! the REST client does not cover well.
 
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     io::Write,
     path::Path,
@@ -125,6 +126,40 @@ struct GhPrResponse {
     /// base branch doesn't require reviews.
     #[serde(default)]
     review_decision: Option<String>,
+    /// `None` when the request didn't ask for reviews (e.g. the list calls),
+    /// so unfetched review state isn't mistaken for "not approved".
+    #[serde(default)]
+    reviews: Option<Vec<GhReview>>,
+}
+
+/// One entry of `reviews`, oldest first.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhReview {
+    #[serde(default)]
+    author: Option<GhReviewAuthor>,
+    #[serde(default)]
+    author_association: Option<String>,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct GhReviewAuthor {
+    #[serde(default)]
+    login: String,
+}
+
+impl GhReview {
+    /// Automated reviewers (e.g. CodeRabbit) are not people whose verdict
+    /// should mark a PR as reviewed.
+    fn is_bot(&self) -> bool {
+        self.author_association.as_deref() == Some("NONE")
+            || self
+                .author
+                .as_ref()
+                .is_some_and(|a| a.login.ends_with("[bot]"))
+    }
 }
 
 /// One entry of `statusCheckRollup`: a CheckRun (`status`/`conclusion`) or a
@@ -313,7 +348,7 @@ impl GhCli {
                 "view",
                 pr_url,
                 "--json",
-                "number,url,state,mergedAt,mergeCommit,title,baseRefName,headRefName,isDraft,statusCheckRollup,reviewDecision",
+                "number,url,state,mergedAt,mergeCommit,title,baseRefName,headRefName,isDraft,statusCheckRollup,reviewDecision,reviews",
             ],
             None,
         )?;
@@ -557,10 +592,9 @@ impl GhCli {
             head_branch: pr.head_ref_name.unwrap_or_default(),
             is_draft: pr.is_draft,
             ci_status: ci_status_from_rollup(&pr.status_check_rollup),
-            reviews_ok: Some(!matches!(
-                pr.review_decision.as_deref(),
-                Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
-            )),
+            reviews_ok: pr.reviews.as_deref().and_then(|reviews| {
+                reviews_ok_from_reviews(pr.review_decision.as_deref(), reviews)
+            }),
         }
     }
 
@@ -621,27 +655,160 @@ impl GhCli {
     }
 }
 
+/// GitHub only computes `reviewDecision` when the base branch has a review
+/// rule. Without one (e.g. a PR stacked on a feature branch) the decision is
+/// empty, so fall back to the human reviewers' verdicts: approved only if a
+/// person approved and nobody requested changes.
+///
+/// Each reviewer's verdict is the last approval, change request or dismissal
+/// in their history; later plain comments don't override it.
+fn reviews_ok_from_reviews(decision: Option<&str>, reviews: &[GhReview]) -> Option<bool> {
+    match decision {
+        Some("APPROVED") => return Some(true),
+        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED") => return Some(false),
+        _ => {}
+    }
+    let mut verdicts: HashMap<&str, Option<bool>> = HashMap::new();
+    for review in reviews.iter().filter(|r| !r.is_bot()) {
+        let login = review.author.as_ref().map_or("", |a| a.login.as_str());
+        match review.state.as_str() {
+            "APPROVED" => verdicts.insert(login, Some(true)),
+            "CHANGES_REQUESTED" => verdicts.insert(login, Some(false)),
+            "DISMISSED" => verdicts.insert(login, None),
+            _ => continue,
+        };
+    }
+    let changes_requested = verdicts.values().any(|v| *v == Some(false));
+    let approved = verdicts.values().any(|v| *v == Some(true));
+    Some(approved && !changes_requested)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn reviews_ok(decision: &str) -> Option<bool> {
-        let raw = format!(r#"{{"number":1,"url":"u","state":"OPEN"{decision}}}"#);
+    fn reviews_ok(extra: &str) -> Option<bool> {
+        let raw = format!(r#"{{"number":1,"url":"u","state":"OPEN"{extra}}}"#);
         GhCli::parse_pr_view(&raw).unwrap().reviews_ok
+    }
+
+    fn review(login: &str, assoc: &str, state: &str) -> String {
+        format!(
+            r#"{{"author":{{"login":"{login}"}},"authorAssociation":"{assoc}","state":"{state}"}}"#
+        )
+    }
+
+    fn with_reviews(reviews: &[String]) -> Option<bool> {
+        reviews_ok(&format!(r#","reviews":[{}]"#, reviews.join(",")))
     }
 
     #[test]
     fn reviews_ok_maps_review_decision() {
-        assert_eq!(reviews_ok(r#","reviewDecision":"APPROVED""#), Some(true));
-        assert_eq!(reviews_ok(r#","reviewDecision":"""#), Some(true));
-        assert_eq!(reviews_ok(r#","reviewDecision":null"#), Some(true));
-        assert_eq!(reviews_ok(""), Some(true));
         assert_eq!(
-            reviews_ok(r#","reviewDecision":"REVIEW_REQUIRED""#),
+            reviews_ok(r#","reviewDecision":"APPROVED","reviews":[]"#),
+            Some(true)
+        );
+        assert_eq!(
+            reviews_ok(r#","reviewDecision":"REVIEW_REQUIRED","reviews":[]"#),
             Some(false)
         );
         assert_eq!(
-            reviews_ok(r#","reviewDecision":"CHANGES_REQUESTED""#),
+            reviews_ok(r#","reviewDecision":"CHANGES_REQUESTED","reviews":[]"#),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn decision_wins_over_reviews() {
+        let raw = format!(
+            r#","reviewDecision":"REVIEW_REQUIRED","reviews":[{}]"#,
+            review("a", "MEMBER", "APPROVED")
+        );
+        assert_eq!(reviews_ok(&raw), Some(false));
+    }
+
+    #[test]
+    fn no_decision_and_no_reviews_is_not_ok() {
+        assert_eq!(
+            reviews_ok(r#","reviewDecision":"","reviews":[]"#),
+            Some(false)
+        );
+        assert_eq!(
+            reviews_ok(r#","reviewDecision":null,"reviews":[]"#),
+            Some(false)
+        );
+        assert_eq!(with_reviews(&[]), Some(false));
+    }
+
+    #[test]
+    fn unfetched_reviews_are_unknown() {
+        assert_eq!(reviews_ok(""), None);
+        assert_eq!(reviews_ok(r#","reviewDecision":"APPROVED""#), None);
+    }
+
+    #[test]
+    fn no_decision_falls_back_to_human_reviews() {
+        let approve = review("a", "MEMBER", "APPROVED");
+        let changes = review("b", "MEMBER", "CHANGES_REQUESTED");
+        let comment = review("c", "MEMBER", "COMMENTED");
+        assert_eq!(with_reviews(std::slice::from_ref(&approve)), Some(true));
+        assert_eq!(
+            with_reviews(&[approve.clone(), comment.clone()]),
+            Some(true)
+        );
+        assert_eq!(with_reviews(&[approve, changes.clone()]), Some(false));
+        assert_eq!(with_reviews(&[changes]), Some(false));
+        assert_eq!(with_reviews(&[comment]), Some(false));
+    }
+
+    #[test]
+    fn later_comment_does_not_erase_approval() {
+        assert_eq!(
+            with_reviews(&[
+                review("a", "MEMBER", "APPROVED"),
+                review("a", "MEMBER", "COMMENTED"),
+            ]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn same_reviewer_latest_verdict_wins() {
+        assert_eq!(
+            with_reviews(&[
+                review("a", "MEMBER", "CHANGES_REQUESTED"),
+                review("a", "MEMBER", "APPROVED"),
+            ]),
+            Some(true)
+        );
+        assert_eq!(
+            with_reviews(&[
+                review("a", "MEMBER", "APPROVED"),
+                review("a", "MEMBER", "CHANGES_REQUESTED"),
+            ]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn dismissed_review_clears_verdict() {
+        assert_eq!(
+            with_reviews(&[
+                review("a", "MEMBER", "APPROVED"),
+                review("a", "MEMBER", "DISMISSED"),
+            ]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn bot_reviews_are_ignored() {
+        assert_eq!(
+            with_reviews(&[review("coderabbitai", "NONE", "APPROVED")]),
+            Some(false)
+        );
+        assert_eq!(
+            with_reviews(&[review("some-app[bot]", "MEMBER", "APPROVED")]),
             Some(false)
         );
     }
