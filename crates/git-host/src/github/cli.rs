@@ -126,8 +126,10 @@ struct GhPrResponse {
     /// base branch doesn't require reviews.
     #[serde(default)]
     review_decision: Option<String>,
+    /// `None` when the request didn't ask for reviews (e.g. the list calls),
+    /// so unfetched review state isn't mistaken for "not approved".
     #[serde(default)]
-    reviews: Vec<GhReview>,
+    reviews: Option<Vec<GhReview>>,
 }
 
 /// One entry of `reviews`, oldest first.
@@ -590,7 +592,9 @@ impl GhCli {
             head_branch: pr.head_ref_name.unwrap_or_default(),
             is_draft: pr.is_draft,
             ci_status: ci_status_from_rollup(&pr.status_check_rollup),
-            reviews_ok: reviews_ok_from_reviews(pr.review_decision.as_deref(), &pr.reviews),
+            reviews_ok: pr.reviews.as_deref().and_then(|reviews| {
+                reviews_ok_from_reviews(pr.review_decision.as_deref(), reviews)
+            }),
         }
     }
 
@@ -700,13 +704,16 @@ mod tests {
 
     #[test]
     fn reviews_ok_maps_review_decision() {
-        assert_eq!(reviews_ok(r#","reviewDecision":"APPROVED""#), Some(true));
         assert_eq!(
-            reviews_ok(r#","reviewDecision":"REVIEW_REQUIRED""#),
+            reviews_ok(r#","reviewDecision":"APPROVED","reviews":[]"#),
+            Some(true)
+        );
+        assert_eq!(
+            reviews_ok(r#","reviewDecision":"REVIEW_REQUIRED","reviews":[]"#),
             Some(false)
         );
         assert_eq!(
-            reviews_ok(r#","reviewDecision":"CHANGES_REQUESTED""#),
+            reviews_ok(r#","reviewDecision":"CHANGES_REQUESTED","reviews":[]"#),
             Some(false)
         );
     }
@@ -722,10 +729,21 @@ mod tests {
 
     #[test]
     fn no_decision_and_no_reviews_is_not_ok() {
-        assert_eq!(reviews_ok(r#","reviewDecision":"""#), Some(false));
-        assert_eq!(reviews_ok(r#","reviewDecision":null"#), Some(false));
-        assert_eq!(reviews_ok(""), Some(false));
+        assert_eq!(
+            reviews_ok(r#","reviewDecision":"","reviews":[]"#),
+            Some(false)
+        );
+        assert_eq!(
+            reviews_ok(r#","reviewDecision":null,"reviews":[]"#),
+            Some(false)
+        );
         assert_eq!(with_reviews(&[]), Some(false));
+    }
+
+    #[test]
+    fn unfetched_reviews_are_unknown() {
+        assert_eq!(reviews_ok(""), None);
+        assert_eq!(reviews_ok(r#","reviewDecision":"APPROVED""#), None);
     }
 
     #[test]
